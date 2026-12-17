@@ -4,7 +4,38 @@ Callback hooks for connecting the LiteLLM proxy to long-term memory (LTM) soluti
 
 The repository currently provides a hook for [MemMachine](https://github.com/MemMachine/MemMachine). Its broader scope allows hooks for other LTM solutions to be added if needed; no additional integrations are currently planned.
 
-The setup, configuration, and behavior described below apply to the MemMachine hook.
+There are two MemMachine hooks. Use one of them, not both:
+
+| Hook | Talks to | Use it when |
+|------|----------|-------------|
+| `memmachine_hook.py` (this page) | MemMachine directly | you run MemMachine on its own |
+| [`platform-hook/`](platform-hook/README.md) | the MemMachine Platform, as a trusted gateway | you run the MemMachine Platform |
+
+You choose with `MEMMACHINE_MODE`:
+
+| `MEMMACHINE_MODE` | What runs |
+|---|---|
+| `core` (the default, also when unset) | `memmachine_hook.py`, as described on this page |
+| `platform` | The hook in `platform-hook/`. Mount that folder next to `memmachine_hook.py` (for example at `/app/platform-hook`) and use the settings in [`platform-hook/README.md`](platform-hook/README.md). The `callbacks` line in `config.yaml` stays the same |
+
+The mode is never guessed from other settings. With `platform`, a missing trusted-gateway key stops LiteLLM at startup; the hook does not fall back to `core`.
+
+### Switching modes
+
+The two hooks never run together, and nothing in a request can change the mode. Four things change when a gateway moves from one mode to the other:
+
+| What | `core` | `platform` |
+|---|---|---|
+| `MEMMACHINE_BASE_URL` | The MemMachine server | The MemMachine Platform. Change it together with the mode: with the wrong pair, the server does not know the path and no request gets memory |
+| `MEMMACHINE_API_KEY` | Sent to `MEMMACHINE_BASE_URL` as it is | The trusted-gateway key. Keep it in `MEMMACHINE_API_KEY_FILE`, which `core` does not read, or remove it before switching to `core`, so it is not sent to the MemMachine server |
+| Open WebUI's signing secret | `FORWARD_USER_INFO_HEADER_JWT_SECRET`. Without it, a request on Open WebUI's shared key is identified by the key, not by the person | `MEMMACHINE_OPENWEBUI_JWT_SECRET`. Without it, LiteLLM does not start when `MEMMACHINE_OPENWEBUI_KEYS` is set |
+| Where memory is kept | In the MemMachine server | In the MemMachine Platform |
+
+- **Memory does not move.** What a person stored in one mode is not found in the other, and a store the `platform` hook was still retrying is not sent in `core`.
+- **In `platform`, `memmachine_hook.py` is still read first.** Its `.env` is loaded before `platform-hook/.env` and wins where both set a variable, and a value it refuses (for example a bad `MEMMACHINE_SEARCH_TYPES`) stops LiteLLM in either mode.
+- **Run the tests of each hook from its own folder.** Both have a `test_hook.py`.
+
+The setup, configuration, and behavior described below apply to `memmachine_hook.py`.
 
 ## MemMachine hook
 
@@ -21,6 +52,8 @@ Clients don't need to change — OpenAI Chat Completions (`/v1/chat/completions`
 |------|---------|
 | `memmachine_hook.py` | MemMachine callback hook (single file, no deps beyond `httpx` + `litellm`) |
 | `test_hook.py` | Unit + live tests (httpx-mocked parsing/injection/store logic + direct MemMachine API) |
+| `test_mode.py` | Unit: `MEMMACHINE_MODE` loads the right hook |
+| `platform-hook/` | The hook for the MemMachine Platform (`MEMMACHINE_MODE=platform`), with its own README, tests and documents |
 | `test_e2e_store.py` | E2E: store path through the litellm proxy → MemMachine |
 | `test_e2e_recall.py` | E2E: 2-turn recall through the litellm proxy → MemMachine |
 | `tools/cleanup_memories.py` | Utility: delete all episodic memories in a MemMachine project |
@@ -93,6 +126,7 @@ docker logs -f <litellm-container>   # look for "Initialized Callbacks" with Mem
 | Var | Default | Notes |
 |-----|---------|-------|
 | `MEMMACHINE_BASE_URL` | — (required, no default) | MemMachine server URL. Must be set in `.env` or the real environment; the hook refuses to start without it. |
+| `MEMMACHINE_MODE` | `core` | `core`: this hook. `platform`: the hook in `platform-hook/`, and the rest of this table does not apply |
 | `MEMMACHINE_API_KEY` | (none) | Only for deployments requiring auth; leave empty for the default self-hosted setup |
 | `MEMMACHINE_PROJECT_ID` | `default` | Default project when `x-memmachine-project` is absent |
 | `MEMMACHINE_AGENT_ID` | `litellm` | Used as `producer` for assistant utterances |

@@ -22,6 +22,12 @@ config.yaml:
       callbacks: memmachine_hook.memmachine_handler
 
 Environment variables:
+  MEMMACHINE_MODE        default core: this file, which talks to MemMachine directly.
+                         platform: hand over to the hook in platform-hook/, which talks
+                         to the MemMachine Platform. This file then handles no
+                         request, but its .env and the settings below are still read
+                         and checked at startup, before the handover.
+                         platform-hook/README.md lists that hook's settings.
   MEMMACHINE_BASE_URL    REQUIRED. No default; the hook refuses to start without it.
   MEMMACHINE_API_KEY     only set for deployments that require auth
   MEMMACHINE_PROJECT_ID  default default
@@ -144,6 +150,33 @@ def _load_env_file() -> None:
 
 
 _load_env_file()
+
+# Which hook runs. "core" (the default) is this file. "platform" is the hook in
+# platform-hook/, for the MemMachine Platform. It is loaded at the end of this file.
+MODE = os.environ.get("MEMMACHINE_MODE", "").strip().lower() or "core"
+if MODE not in ("core", "platform"):
+    raise RuntimeError(f"MEMMACHINE_MODE must be core or platform, not {MODE!r}.")
+
+
+def _load_platform_hook():
+    """The module of platform-hook/memmachine_hook.py, next to this file."""
+    import importlib.util
+
+    folder = Path(__file__).resolve().parent / "platform-hook"
+    path = folder / "memmachine_hook.py"
+    if not path.is_file():
+        raise RuntimeError(
+            f"MEMMACHINE_MODE=platform needs the platform-hook folder next to this file: {path} is missing."
+        )
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))  # for its memmachine_adapters package
+    spec = importlib.util.spec_from_file_location("memmachine_hook", path)
+    module = importlib.util.module_from_spec(spec)
+    # The platform hook's adapters import it as memmachine_hook, so the name must
+    # mean that module from here on, not this file.
+    sys.modules["memmachine_hook"] = module
+    spec.loader.exec_module(module)
+    return module
 
 _raw_base_url = os.environ.get("MEMMACHINE_BASE_URL", "").rstrip("/")
 if not _raw_base_url:
@@ -1079,4 +1112,7 @@ class MemMachineHook(CustomLogger):
             )
 
 
-memmachine_handler = MemMachineHook()
+if MODE == "platform":
+    memmachine_handler = _load_platform_hook().memmachine_handler
+else:
+    memmachine_handler = MemMachineHook()
