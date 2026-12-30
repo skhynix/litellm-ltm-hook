@@ -12,7 +12,7 @@ One line per hook call, in order:
 
 Edits from the recording: other headers dropped; home-directory paths replaced;
 strings were cut at 300 characters by the probe, so a cut wrapper block such as
-`<system-reminder>` gets its closing tag back.
+`<system-reminder>`, or the hand-back's `<agent-message>`, gets its closing tag back.
 
 `task-notification-2.1.285.json` is the other hand-back shape, from a live run
 through the hook: the subagent's request headers, the hand-back request's

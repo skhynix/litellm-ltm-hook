@@ -7,7 +7,9 @@ Each case loads the hook in a fresh Python, the way LiteLLM does (by file path,
 through litellm's own get_instance_fn), because the choice is made at import.
 """
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,14 +31,18 @@ if adapters is not None:
 """
 
 
-def load(tmp_path, **env):
-    """Load the callback as LiteLLM would; (return code, stdout, stderr)."""
+def clean_env(**env):
     clean = {k: v for k, v in os.environ.items()
              if not k.startswith("MEMMACHINE_") and k != "FORWARD_USER_INFO_HEADER_JWT_SECRET"}
     clean.update({"MEMMACHINE_BASE_URL": "http://memory.invalid", **env})
+    return clean
+
+
+def load(tmp_path, config=None, **env):
+    """Load the callback as LiteLLM would; (return code, stdout, stderr)."""
     # The config file is next to the hook, as in a deployment; cwd is elsewhere.
-    done = subprocess.run([sys.executable, "-c", LOAD, str(ROOT / "config.yaml")],
-                          cwd=tmp_path, env=clean, capture_output=True, text=True, timeout=120)
+    done = subprocess.run([sys.executable, "-c", LOAD, str(config or ROOT / "config.yaml")],
+                          cwd=tmp_path, env=clean_env(**env), capture_output=True, text=True, timeout=120)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -80,3 +86,56 @@ def test_an_unknown_mode_is_refused(tmp_path):
     code, out, err = load(tmp_path, MEMMACHINE_MODE="auto")
     assert code != 0
     assert "MEMMACHINE_MODE must be core or platform" in err
+
+
+def test_platform_mode_loads_from_a_configmap_mount(tmp_path):
+    """Kubernetes mounts a ConfigMap's file as a link into a hidden folder of the
+    volume. The platform-hook folder is beside the link, not beside its target."""
+    app = tmp_path / "app"
+    hidden = app / "..2026_12_29_00_00_00.123"
+    hidden.mkdir(parents=True)
+    shutil.copy(ROOT / "memmachine_hook.py", hidden / "memmachine_hook.py")
+    (app / "memmachine_hook.py").symlink_to(hidden / "memmachine_hook.py")
+    (app / "platform-hook").symlink_to(ROOT / "platform-hook", target_is_directory=True)
+    code, out, err = load(tmp_path, config=app / "config.yaml", MEMMACHINE_MODE="platform",
+                          MEMMACHINE_API_KEY="mmtg-test", MEMMACHINE_DEAD_LETTER=str(tmp_path / "dead-letter.jsonl"))
+    assert code == 0, err
+    assert source_file(out).resolve() == PLATFORM
+
+
+def test_replay_in_platform_mode_runs_the_platform_hooks_replay(tmp_path):
+    """`python memmachine_hook.py replay` on this file, in platform mode: the platform
+    hook's replay runs, and the running gateway's pending file is left alone."""
+    record = {"user": "alice@corp.com", "binding": "b1", "session_id": "s1", "prompt_id": "p1",
+              "prompt": "Q", "answer": "A"}
+    dead = tmp_path / "dead-letter.jsonl"
+    dead.write_text(json.dumps(record) + "\n")
+    pending = tmp_path / "dead-letter.jsonl.pending"
+    pending.write_text(json.dumps({**record, "prompt_id": "p2"}) + "\n")
+    before = pending.read_text()
+    env = clean_env(MEMMACHINE_MODE="platform", MEMMACHINE_API_KEY="mmtg-test",
+                    MEMMACHINE_BASE_URL="http://127.0.0.1:1", MEMMACHINE_DEAD_LETTER=str(dead))
+    done = subprocess.run([sys.executable, str(ROOT / "memmachine_hook.py"), "replay"],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "stored 0" in done.stdout and "1 left" in done.stdout      # nothing listens there: kept for later
+    assert pending.read_text() == before
+    kept = [json.loads(line) for line in dead.read_text().splitlines()]
+    assert [k["prompt_id"] for k in kept] == ["p1"] and kept[0]["idempotency_key"]
+
+
+def test_platform_mode_reads_the_url_from_the_platform_hooks_env_file(tmp_path):
+    """platform-hook/README.md: a .env next to that hook is read too."""
+    app = tmp_path / "app"
+    shutil.copytree(ROOT / "platform-hook", app / "platform-hook",
+                    ignore=shutil.ignore_patterns(".env", "__pycache__", ".venv", ".pytest_cache", "dead-letter*"))
+    shutil.copy(ROOT / "memmachine_hook.py", app / "memmachine_hook.py")
+    (app / "platform-hook" / ".env").write_text(
+        f"MEMMACHINE_BASE_URL=http://platform.invalid\nMEMMACHINE_API_KEY=mmtg-test\n"
+        f"MEMMACHINE_DEAD_LETTER={tmp_path / 'dead-letter.jsonl'}\n")
+    env = clean_env(MEMMACHINE_MODE="platform")
+    del env["MEMMACHINE_BASE_URL"]
+    done = subprocess.run([sys.executable, "-c", LOAD, str(app / "config.yaml")], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert source_file(done.stdout) == app / "platform-hook" / "memmachine_hook.py"

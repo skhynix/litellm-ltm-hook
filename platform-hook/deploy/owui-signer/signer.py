@@ -41,7 +41,12 @@ PLAIN = {"x-openwebui-user-name", "x-openwebui-user-id", "x-openwebui-user-email
 # Owned by the connection, not the request, so rebuilt on each side.
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
 
-client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(600, connect=10))
+# No cap on connections: a streamed answer holds its connection for as long as the
+# model writes, and httpx's default cap of 100 would leave the 101st chat waiting
+# for a free one. Open WebUI on this host is the only client. If no connection can
+# be had all the same, the request fails in 10 seconds (`pool`), not in 600.
+client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(600, connect=10, pool=10),
+                           limits=httpx.Limits(max_connections=None, max_keepalive_connections=100))
 
 
 def mint(headers) -> str | None:

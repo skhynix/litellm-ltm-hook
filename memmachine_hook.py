@@ -118,15 +118,16 @@ except ImportError:  # pragma: no cover - exercised by deployments without PyJWT
     jwt = None
 
 
-def _load_env_file() -> None:
-    """Load KEY=VALUE pairs from a .env file in the hook's directory into os.environ.
+def _load_env_file(folder: Optional[Path] = None) -> None:
+    """Load KEY=VALUE pairs from a .env file in the hook's directory (or `folder`) into
+    os.environ.
 
     Only sets a variable if it isn't already set in the real environment, so real
     env vars always win. Minimal parser: skips blank lines and comments (#),
     strips an optional leading `export `, and strips surrounding quotes. No
     dependency on python-dotenv — the hook stays single-file.
     """
-    env_path = Path(__file__).resolve().parent / ".env"
+    env_path = (folder or Path(__file__).resolve().parent) / ".env"
     if not env_path.is_file():
         return
     try:
@@ -158,16 +159,43 @@ if MODE not in ("core", "platform"):
     raise RuntimeError(f"MEMMACHINE_MODE must be core or platform, not {MODE!r}.")
 
 
+def _platform_hook_file() -> Path:
+    """platform-hook/memmachine_hook.py, next to this file.
+
+    Next to this file as it was loaded, before next to where a symbolic link leads:
+    Kubernetes mounts a ConfigMap's file as a link into a hidden folder of the
+    volume, and the platform-hook folder is mounted beside the link, not there."""
+    here = Path(os.path.abspath(__file__)).parent
+    folders = [here / "platform-hook", Path(__file__).resolve().parent / "platform-hook"]
+    for folder in folders:
+        if (folder / "memmachine_hook.py").is_file():
+            return folder / "memmachine_hook.py"
+    raise RuntimeError(
+        "MEMMACHINE_MODE=platform needs the platform-hook folder next to this file: "
+        f"{folders[0] / 'memmachine_hook.py'} is missing."
+    )
+
+
+def _run_platform_hook() -> None:
+    """Run the platform hook's own command line (`replay`) with this file's arguments.
+
+    As a script it builds no handler: a handler takes the pending file of the
+    gateway that is running, which a replay must leave alone."""
+    import runpy
+
+    path = _platform_hook_file()
+    if str(path.parent) not in sys.path:
+        sys.path.insert(0, str(path.parent))
+    sys.argv[0] = str(path)
+    runpy.run_path(str(path), run_name="__main__")
+
+
 def _load_platform_hook():
     """The module of platform-hook/memmachine_hook.py, next to this file."""
     import importlib.util
 
-    folder = Path(__file__).resolve().parent / "platform-hook"
-    path = folder / "memmachine_hook.py"
-    if not path.is_file():
-        raise RuntimeError(
-            f"MEMMACHINE_MODE=platform needs the platform-hook folder next to this file: {path} is missing."
-        )
+    path = _platform_hook_file()
+    folder = path.parent
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))  # for its memmachine_adapters package
     spec = importlib.util.spec_from_file_location("memmachine_hook", path)
@@ -177,6 +205,12 @@ def _load_platform_hook():
     sys.modules["memmachine_hook"] = module
     spec.loader.exec_module(module)
     return module
+
+
+if MODE == "platform":
+    # Its .env too, before the checks below: the platform's URL may be set only there.
+    # What this file's .env set stays.
+    _load_env_file(_platform_hook_file().resolve().parent)
 
 _raw_base_url = os.environ.get("MEMMACHINE_BASE_URL", "").rstrip("/")
 if not _raw_base_url:
@@ -1112,7 +1146,12 @@ class MemMachineHook(CustomLogger):
             )
 
 
-if MODE == "platform":
+if MODE == "platform" and __name__ == "__main__":
+    # `python memmachine_hook.py replay [path]` in platform mode is the platform
+    # hook's command. Loading that hook as a module instead would build its handler,
+    # replay nothing, and move the running gateway's pending answers aside.
+    _run_platform_hook()
+elif MODE == "platform":
     memmachine_handler = _load_platform_hook().memmachine_handler
 else:
     memmachine_handler = MemMachineHook()

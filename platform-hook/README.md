@@ -15,9 +15,13 @@ A LiteLLM callback hook that gives long-term memory through the **MemMachine Pla
 >     volumes:
 >       - ./memmachine_hook.py:/app/memmachine_hook.py:ro
 >       - ./platform-hook:/app/platform-hook:ro
+>       - memmachine-state:/var/lib/memmachine-hook         # writable: see below
 >     environment:
 >       MEMMACHINE_MODE: "platform"
+>       MEMMACHINE_DEAD_LETTER: "/var/lib/memmachine-hook/dead-letter.jsonl"
 > ```
+>
+> The hook's folder is mounted read-only here, so `MEMMACHINE_DEAD_LETTER` must point at a folder the gateway can write (a named volume above). The hook keeps two files there: stores that failed, and answers not yet stored, which is what carries them across a restart. Without a writable folder both are lost, and the hook says so at startup (`dead_letter_not_writable`). In this mode, `python memmachine_hook.py replay` on the repository's `memmachine_hook.py` runs this hook's replay.
 >
 > The `callbacks` line stays `memmachine_hook.memmachine_handler`. Loaded this way, the hook finds its `memmachine_adapters` folder by itself. The steps below show the other way: mounting this folder's files directly, with no `MEMMACHINE_MODE`.
 >
@@ -66,6 +70,7 @@ services:
       - ./memmachine_hook.py:/app/memmachine_hook.py:ro
       - ./memmachine_adapters:/app/memmachine_adapters:ro
       - ./config.yaml:/app/config.yaml:ro
+      - memmachine-state:/var/lib/memmachine-hook         # writable: failed and pending stores
     command:
       - "--config"
       - "/app/config.yaml"
@@ -75,6 +80,8 @@ services:
       MEMMACHINE_BASE_URL: "https://memory.example.com"   # the platform's memmachine-gateway
       MEMMACHINE_API_KEY: "mmtg-..."                      # the trusted-gateway key a platform admin issued
       MEMMACHINE_OPENWEBUI_KEYS: "openwebui"              # Open WebUI's LiteLLM key (alias or hash)
+      MEMMACHINE_OPENWEBUI_JWT_SECRET: "${OPENWEBUI_JWT_SECRET}"   # required with the line above: the secret Open WebUI signs its user token with
+      MEMMACHINE_DEAD_LETTER: "/var/lib/memmachine-hook/dead-letter.jsonl"   # /app is read-only here
       MEMMACHINE_TOP_K: "8"
       MEMMACHINE_TIMEOUT: "10"
       MEMMACHINE_SEARCH_TYPES: "episodic"
@@ -121,8 +128,8 @@ Every setting the hook reads. A `.env` next to `memmachine_hook.py` is read too;
 | Var | Default | Notes |
 |-----|---------|-------|
 | `MEMMACHINE_BASE_URL` | — (required, no default) | The MemMachine Platform's URL. Must be set in `.env` or the real environment; the hook refuses to start without it. |
-| `MEMMACHINE_API_KEY` | — (required, or the file below) | The trusted-gateway key a platform admin issued to this LiteLLM (it starts `mmtg-`). The hook refuses to start without it |
-| `MEMMACHINE_API_KEY_FILE` | (none) | A file holding the trusted-gateway key instead. The hook reads it again whenever it changes, so a key can be rotated without a restart: issue a new key, write it to the file, then revoke the old one |
+| `MEMMACHINE_API_KEY` | — (required, or the file below) | The trusted-gateway key a platform admin issued to this LiteLLM (it starts `mmtg-`). The hook refuses to start without it, and with a key that does not start `mmtg-`: the platform would take any other key of its own (a person's API key) for that one person, for every user |
+| `MEMMACHINE_API_KEY_FILE` | (none) | A file holding the trusted-gateway key instead. The hook reads it again whenever it changes, so a key can be rotated without a restart: issue a new key, write it to the file, then revoke the old one. The hook refuses to start if the file cannot be read, or is empty with no `MEMMACHINE_API_KEY` to use instead; a file found empty later (mid-rotation) keeps the last key read |
 | `MEMMACHINE_OPENWEBUI_KEYS` | (none) | Open WebUI's shared LiteLLM key(s), comma-separated, each by its alias or its hash. A request on one is for the user named in Open WebUI's signed token (below) |
 | `MEMMACHINE_OPENWEBUI_JWT_SECRET` | — (required with `MEMMACHINE_OPENWEBUI_KEYS`) | The secret Open WebUI signs its user token with (Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`, or the signer's beside an Open WebUI older than 0.10), at least 32 bytes. The hook checks each token with it. With `MEMMACHINE_OPENWEBUI_KEYS` set and this missing or shorter, the hook refuses to start |
 | `MEMMACHINE_NO_PERSON_KEYS` | (none) | Keys several people use (a team's, a job's), comma-separated by alias or hash. They get no memory, even if they have an owner email |
@@ -140,11 +147,14 @@ Every setting the hook reads. A `.env` next to `memmachine_hook.py` is read too;
 | `MEMMACHINE_MODELS` | (empty) | Optional comma-separated allowlist; empty = rely on prefix only |
 | `MEMMACHINE_MODEL_PREFIX` | `memmachine-` | Only model names with this prefix get the hook; empty string disables the check (applies to all models) |
 | `MEMMACHINE_SEARCH_TYPES` | `episodic` | `episodic`, `semantic`, or a comma-separated combination. `all`, `*`, empty, and `[]` request all types; unknown values fail at startup. Keep `episodic`: semantic search reads org-level sets, so it would cross the person's projects |
-| `MEMMACHINE_STORE_TYPES` | `episodic` | The same values, for stores. Semantic memory stays off: MemMachine adds org-level semantic sets to every project |
+| `MEMMACHINE_STORE_TYPES` | `episodic` | The same values, for stores, from every client (Claude Code, Open WebUI and the rest). Semantic memory stays off: MemMachine adds org-level semantic sets to every project. Open WebUI's turns were stored with every type before this setting applied to them; set `all` to keep that |
+| `MEMMACHINE_TASK_PREFIX` | `### Task:` and the openings of the emoji and merged-answer prompts | How Open WebUI's own background prompts begin (a chat's title, tags, follow-up questions). A request whose last user message begins so gets no memory and is not stored; nor does Open WebUI's request to choose a tool. Comma-separated for several, in place of the defaults; `none` turns the rule off, tool choice included. With custom task prompts in Open WebUI, set it to how they begin, or give Open WebUI a task model without the `memmachine-` prefix |
 | `MEMMACHINE_SESSION_IDLE` | `1800` | Seconds before an idle turn is stored and forgotten |
 | `MEMMACHINE_REQUEST_MAX` | `600` | Seconds a model request may keep its turn past idle |
+| `MEMMACHINE_TOOL_WAIT` | `86400` | Seconds a turn waits for a tool's result (a long command, a permission prompt left unanswered) before it is forgotten |
+| `MEMMACHINE_RETRIEVAL_END` | `</context>` | Where Open WebUI's retrieval wrapper ends. In a chat with a file, a knowledge base or web search, Open WebUI puts its retrieval prompt and the sources before the person's message; only what follows the last such tag is searched with and stored. A custom retrieval prompt is recognised only in requests on `MEMMACHINE_OPENWEBUI_KEYS`, or that send `x-memmachine-client: openwebui`. Set it to your closing tag if Open WebUI has a custom retrieval prompt; `none` turns the rule off |
 | `MEMMACHINE_MAX_SESSIONS` | `1000` | Turns held at once; the oldest is stored and dropped past it |
-| `MEMMACHINE_DEAD_LETTER` | `dead-letter.jsonl` next to the hook | Stores whose outcome is still unknown after their retries (prompts and answers, mode 0600), resent by `python memmachine_hook.py replay [path]`; `<path>.pending` holds stores not yet done, across a restart |
+| `MEMMACHINE_DEAD_LETTER` | `dead-letter.jsonl` next to the hook | Stores whose outcome is still unknown after their retries (prompts and answers, mode 0600), resent by `python memmachine_hook.py replay [path]`; `<path>.pending` holds stores not yet done, across a restart. Its folder must be writable by the gateway: set this wherever the hook's folder is mounted read-only (logged at startup as `dead_letter_not_writable`) |
 | `MEMMACHINE_TRACE` | `1` | One line per memory step (turn, search, store) on stderr, ids only, with LiteLLM's request id, which the hook sends the Platform as `X-Request-Id` so its audit log joins on it |
 
 ## The model's input limit
@@ -153,7 +163,7 @@ Every model has a maximum input size, counted in tokens. The memory block makes 
 
 The hook gets both numbers from LiteLLM:
 
-- **The limit** is `max_input_tokens` from LiteLLM's model list. If LiteLLM does not know a model's limit, set it in the proxy config. You can also set a lower number there to leave some room:
+- **The limit** is `max_input_tokens` from LiteLLM's model list. A model name with several deployments has the smallest of their limits, since LiteLLM may use any of them; if one deployment's limit is unknown, so is the name's. If LiteLLM does not know a model's limit, set it in the proxy config. You can also set a lower number there to leave some room:
 
   ```yaml
   model_list:
@@ -162,7 +172,7 @@ The hook gets both numbers from LiteLLM:
       model_info: {max_input_tokens: 120000}
   ```
 
-- **The size of the request** is LiteLLM's own token count.
+- **The size of the request** is LiteLLM's own token count. An image counts for a fixed 5,000 tokens, and a PDF or another file for a third of a token per character of its data: more than a model bills, so the block is left out a little early, never added past the limit. The hook never downloads an image to measure it.
 
 If the hook cannot check, it adds no memory. That happens when the model has no known limit, or when LiteLLM's token counting is off (`disable_token_counter`). Each case is logged with the model name, so the logs show which models need a limit: `no_input_limit`, `token_counting_off`, `token_count_failed`, `block_does_not_fit`.
 
@@ -225,6 +235,7 @@ The body names no organization. It names no project either, so the turn uses the
 - The repository's `ANTHROPIC_CUSTOM_HEADERS` replaces the developer's own, so keep the `x-memmachine-client` line in it too.
 - Claude Code reads the repository's settings only when started in the repository's root. A session started in a subdirectory sends no project, so it uses personal memory.
 - The person must belong to the project. If not, the platform refuses (`project-not-granted`): that turn gets no memory and is not stored. The hook never falls back to personal memory.
+- A team project's memory is its members', so its memory block says so and each excerpt names its author: `bob (user): ...` is what Bob said, `bob (assistant): ...` an answer Bob was given. The names are the usernames the platform returns with the search; an author it does not name is `a member`. Personal memory's block is unchanged (`user: ...`).
 - The hook sends it as `project_id` in the search and store bodies, as the platform's API takes it (MemMachine-Platform #1618, the implementation of #1561).
 - Only Claude Code's requests are read for it. Open WebUI and other clients always use personal memory.
 - #1561's first phase names no project at all. This is an addition: without the header, the hook does exactly what #1561's first phase says.

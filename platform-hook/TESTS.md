@@ -89,7 +89,7 @@ user identifier the same way the hook does it (e.g. `alice@example.com` ->
 - `--org ORG_ID` — target this raw org_id directly (overrides env var)
 - `--user USER_ID` — derive org_id from this user identifier (slugified), overrides env var
 - `--dry-run` — list what would be deleted; delete nothing
-- `--keep USER` — comma-separated canonical (slugified) `producer_id`s to preserve (memories stored before the hook stopped naming the person; newer ones carry `user`)
+- `--keep USER` — comma-separated users to preserve, each by email or by `producer_id` (the email, slugified) (memories stored before the hook stopped naming the person; newer ones carry `user`)
 
 ### Run
 

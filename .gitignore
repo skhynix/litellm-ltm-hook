@@ -2,6 +2,8 @@
 .env
 .env.local
 *.key
+# filled-in copies of the *.env.example templates (platform-hook/deploy/env/)
+*.env
 
 # logs
 *.log

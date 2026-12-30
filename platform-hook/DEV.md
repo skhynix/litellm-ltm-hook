@@ -33,8 +33,25 @@ The general rule works for every client. It looks at the request's last message 
 - **A tool result** continues the turn. The hook puts the same memory block back, without searching again.
 - **Only a notice** from the client (for example Claude Code's `<system-reminder>`) also continues the turn. Claude Code sends a background agent's report this way.
 - **The first reply that calls no tool** ends the turn. The hook stores the question and that reply.
+- **The memory block never parts a tool call from its result.** It goes before the person's message. When the person types while a tool call is pending, Claude Code sends the refused call's result and the new text in one message: the block then goes before that call, because a provider refuses a request whose tool result does not follow its call.
 
-To know which open turn a request continues, the hook keys each turn by: the person, the LiteLLM key, Claude Code's session id (if sent), and a fingerprint (digest) of the conversation up to the person's last message. Every request of the same turn repeats that part of the conversation, so it has the same key. A new question changes it.
+To know which open turn a request continues, the hook keys each turn by: the person, the LiteLLM key, Claude Code's session id (if sent), and a fingerprint (digest) of the conversation up to the person's last message. Every request of the same turn repeats that part of the conversation, so it has the same key. A new question changes it. The Open WebUI adapter's turns are keyed by the model too: Open WebUI can put one question to several models at once, and each model's answer is a turn of its own, searched and stored. Claude Code can change model within a turn, so its turns are not keyed by it.
+
+**What counts as a notice.** Claude Code wraps its own text in many tags, so in a Claude Code request every complete XML-like block that starts a line is a notice, and is left out of the person's text. In any other client's request the person's text is kept as typed or pasted, XML and HTML included: only a `<system-reminder>` block is a notice there (`GENERIC_NOTICE_TAGS`). The stripping is one pass over the text, in linear time: it runs on the event loop, on text of any size.
+
+**Open WebUI's retrieval wrapper.** In a chat with a file, a knowledge base or web search, Open WebUI (unless `RETRIEVAL_SYSTEM_CONTEXT=true`) puts its retrieval prompt and the retrieved sources, in `<context>...</context>`, before the person's text in the same user message. Those are not the person's words: in Open WebUI's requests (on its own key, or naming itself in `x-memmachine-client`), the person's text is what follows the last `</context>` (`without_retrieval()`, `MEMMACHINE_RETRIEVAL_END`). In any other client's request, only a text that begins as one of Open WebUI's default retrieval prompts (`RETRIEVAL_PROMPTS`) is cut so: a person may type `Summarise this: <context>...</context>` themselves, and all of it is theirs. The message sent to the model is not changed.
+
+**A prompt typed while a tool call is pending.** When the person refuses a tool call and types a new instruction, Claude Code sends the refused call's `tool_result`, its own line `[Request interrupted by user for tool use]` and the person's text in one user message. A message of tool results that also holds the person's own text is the person's: it starts a turn, and that text is part of the turn's key, so two instructions typed at the same pending call are two turns. No recorded fixture holds an interrupt yet; the shape is from Claude Code's behaviour as described in review.
+
+**A turn that waits for a tool.** A turn whose last reply called a tool is not swept at `MEMMACHINE_SESSION_IDLE`: the result may take long (a build, a permission prompt nobody answered). It is forgotten after `MEMMACHINE_TOOL_WAIT` (a day), or when `MEMMACHINE_MAX_SESSIONS` is reached.
+
+**Responses tool calls.** On `/v1/responses`, every output item the client must answer continues the turn (`RESPONSES_CLIENT_CALLS`: `function_call`, `custom_tool_call`, `local_shell_call`, `shell_call`, `apply_patch_call`, `computer_call`, `mcp_approval_request`), and every `..._call_output` input item is a tool result. Items the provider runs itself (`web_search_call` and the like) are not calls.
+
+**Call ids.** A reply is joined to its turn by LiteLLM's call id, which a client can set. If requests of two turns come under one id, neither is stored, also when the first one's last attempt failed (LiteLLM may be retrying it). The id is free again when its request succeeds, or fails for good (`async_post_call_failure_hook`).
+
+**A stopped answer.** When the person presses Stop, LiteLLM reports the cut-off stream as a success, to bill it, with `client_disconnected` in the request's metadata. That text is not stored. The turn stays open: the same question sent again continues it, and otherwise it is dropped once idle.
+
+**Open WebUI's own prompts.** After an answer, Open WebUI asks the chat's model for a title, tags and follow-up questions. Each is one user message that begins `### Task:` (the emoji and merged-answer prompts begin in their own way). Before an answer, in a chat with tools that does not use the model's native tool calls, it also asks the model which tool to call: one user message that quotes the chat (`History:`), under a system prompt that lists the tools (`is_tool_selection()`). Such a request is not what the person asked: it gets no memory and is not stored (`outcome=client_task` in the trace; `MEMMACHINE_TASK_PREFIX`).
 
 A few cases follow from this:
 
@@ -45,15 +62,17 @@ A few cases follow from this:
 
 **Claude Code with hint headers.** When the developer sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`, Claude Code sends more, and the hook uses it:
 
-- A turn is all requests with the same `x-claude-code-prompt-id`.
+- A turn is all requests with the same `x-claude-code-prompt-id`, in the same session and the same project: a request that names another project (`x-memmachine-project`) is another turn, with its own search.
 - Only requests with `x-claude-code-request-class: main` get memory. Subagents, titles and compaction get none.
 
-Without hint headers, Claude Code gets the general rule. The cost: a subagent's own conversation looks like the person's, so it is searched and stored as a turn of its own.
+Without hint headers, Claude Code gets the general rule. Its own background prompts (the auto-mode classifier, the session title, compaction) are recognised by their wording in Claude Code 2.1.285 and get no memory (`is_background()`). The cost: another version may word them differently, and they are then searched and stored as the person's; and a subagent's own conversation looks like the person's, so it is searched and stored as a turn of its own.
 
-**Background agents in Claude Code.** The Agent tool answers at once ("launched"). So the next reply calls no tool, although the work is not done. Later, the agent's report arrives as a notice, naming the tool call that launched it (`<tool-use-id>`). So:
+**Background agents in Claude Code.** For an agent that runs in the background, the Agent tool answers at once ("Async agent launched", with the agent's id). So the next reply calls no tool, although the work is not done. Later, the agent's report arrives as a notice: a `<task-notification>` naming the tool call that launched it (`<tool-use-id>`), or, in Claude Code 2.1.285, an `<agent-message from="the agent's id">` after the line "Another Claude session sent a message:". That line is Claude Code's, not the person's, so the hand-back is a notice and is never stored as something the person said. So:
 
-- A turn that launched an agent is held, not stored, until every agent it launched has reported.
-- The report, and the requests after it, join that turn. The turn is stored with the answer after the last report.
+- An agent that runs in the foreground returns its report as the Agent call's own result. Nothing is waited for: the turn ends at its answer, as any other.
+- A turn that launched a background agent is held, not stored, until every agent it launched has reported.
+- The report, and the requests after it, join that turn, also when the person asked something else in between. The turn is stored with the answer after the last report.
+- Only the result of an Agent (or Task) call can acknowledge a launch. Bash answers "Command running in background" for its own background commands; no turn waits for those.
 - If an agent never reports, the turn is stored with its last reply once it has been idle for `MEMMACHINE_SESSION_IDLE` seconds.
 
 This follows MemMachine-Platform #1561 ("A turn").
@@ -118,7 +137,12 @@ user_api_key_hash    = "88f3..."
 ...
 ```
 
-So the hook decides who the person is only once, before the call, and keeps that with the turn. After the call, it does not decide again. It uses `user_api_key_hash` and LiteLLM's call id only to find the turn, and stores under the person it already found.
+So the hook decides who the person is only once, before the call, and keeps that with the turn. After the call, it finds the turn by LiteLLM's call id, and stores under the person it already found. Only when the call id is unknown (Claude Code with hint headers) does it find the turn by its key instead: the key's hash, the person (worked out again from what LiteLLM kept), the session and the prompt id. A turn found so is used only if it is that person's.
+
+Two things about the call id:
+
+- **A failed attempt keeps it.** LiteLLM reports each failed attempt of a call, then retries or falls back to another model under the same call id. So a failure does not forget the call: the success after it still finds the turn and is stored, whatever the model that answered is called.
+- **A client can set it** (`x-litellm-call-id`). Every request holds its call id from its pre-call to its end, a request without memory too (a model without the prefix, `x-memmachine-disable`). If a second request comes under an id another still holds, a reply cannot be told from the other's, so neither is stored, and the id is not used again (`shared_call_id` in the log, once). One person's answer is never stored as another's.
 
 This way, the store always goes to the same person the search was for. Section 9 says how the person is chosen.
 
@@ -143,7 +167,7 @@ Before the pre-call hook runs, LiteLLM converts Anthropic requests to the Chat C
 
 The block exists only in the request the hook sends to the model. The client gets only the answer. LiteLLM does not save the changed request. So the next request from the client has no block in its history, and the hook searches and adds a block again for the new turn.
 
-**The guard.** If a request already has a `<memory>` block in its history, the hook does not search and does not add another one. It still stores the turn. This is rare: it happens only when a client sends back a request the hook has already changed, for example a client that caches requests and sends one again.
+**The guard.** If a request already has the hook's own memory block in its history (recognised by its first words, not by `<memory>` alone, which any system prompt may mention), the hook does not search and does not add another one. The turn is not stored either: without a served search it has no binding. This is rare: it happens only when a client sends back a request the hook has already changed, for example a client that caches requests and sends one again.
 
 ## 6. Anthropic requests keep some fields elsewhere
 
@@ -197,7 +221,8 @@ So `project-busy` (503) does not start the backoff, and `binding-not-held` (409)
 
 | The platform answers | Search | Store | Starts a backoff? |
 |---|---|---|---|
-| A refusal by name: `credential-refused`, `account-disabled`, `project-not-granted`, `role-not-allowed`, `binding-not-held`, `quota-exceeded` | No memory. Logged once per key, project and refusal. | Dropped. Not kept for later. | No |
+| A refusal by name: `account-disabled`, `project-not-granted`, `role-not-allowed`, `binding-not-held`, `quota-exceeded` | No memory. Logged once per key, project and refusal. | Dropped. Not kept for later. | No |
+| `credential-refused` (or a 401 with no name): the trusted-gateway key is wrong or revoked | No memory. Logged once per key. | Not retried. Kept in the dead-letter file, for a replay with the right key. | No |
 | `project-busy` (the project is being deleted) | No memory | Sent again at once | No |
 | 409 that says "resend in N seconds" | — | Sent again after N seconds | No |
 | 404 with no name | No memory. The project is just empty. | Kept in the dead-letter file | No |
@@ -213,6 +238,7 @@ A *backoff* is a pause. When the platform seems to be down, the hook stops calli
 
 - The first failure starts a pause of `MEMMACHINE_BACKOFF_BASE` seconds (default 5).
 - Each further failure in a row doubles the pause, up to `MEMMACHINE_BACKOFF_MAX` seconds (default 300).
+- One outage counts once. When the platform stalls, every call in flight fails, and each of those failures is the same news: the first starts the pause, and the rest change nothing. Only the probe's failure lengthens it.
 - During the pause, searches are skipped. The chat goes on without memory. The trace shows `outcome=backoff`.
 - When the pause ends, the hook lets exactly one request through to test the platform. This is the *probe*. If it works, the pause is over. If it fails, a longer pause starts.
 - A refusal by name never starts a pause. It means the platform is up and said no to one person.
@@ -252,8 +278,9 @@ The fix is an `Idempotency-Key`: a random ID the hook puts in the header of each
 
 ### The dead-letter and pending files
 
-- **The dead-letter file** (`MEMMACHINE_DEAD_LETTER`) holds stores that still failed after all retries, with their keys. It contains prompts and answers, so it is created with mode 0600. Run `python memmachine_hook.py replay` to send them again. Replay drops a store the platform refuses by name, one first sent more than 24 hours ago, and one written before the hook spoke #1561's interface (it has no `binding` field, and named the person another way).
-- **The pending file** (`<dead-letter>.pending`) holds stores that are not done yet: waiting for the turn to end, or being retried. LiteLLM does not run shutdown hooks when it stops, so this file is what saves them. At startup, the hook moves them into the dead-letter file.
+- **The dead-letter file** (`MEMMACHINE_DEAD_LETTER`) holds stores that still failed after all retries, with their keys. It contains prompts and answers, so it is created with mode 0600. Run `python memmachine_hook.py replay` to send them again. Replay drops a store the platform refuses by name, one first sent more than 24 hours ago, and one written before the hook spoke #1561's interface (it has no `binding` field, and named the person another way). It does not drop on `credential-refused`: a wrong or revoked trusted-gateway key gets that for every store, so those stay in the file for a replay with the right key. Replay writes each store's key to the file before it sends anything, so a replay that is interrupted and run again cannot store a turn twice. Run again, it replays what the interrupted one left, then what was dead-lettered since.
+- **The pending file** (`<dead-letter>.pending`) holds stores that are not done yet: waiting for the turn to end, or being retried. LiteLLM does not run shutdown hooks when it stops, so this file is what saves them. At startup, the hook moves them into the dead-letter file. If the dead-letter file cannot be written (then, or when a store gives up), the stores stay in the pending file and are offered to the dead-letter file again at each sweep.
+- Both files need a folder the gateway can write. The default is the hook's own folder, which the README's mounts make read-only: set `MEMMACHINE_DEAD_LETTER` there. The hook logs `dead_letter_not_writable` at startup otherwise.
 
 ### What is logged
 
@@ -284,7 +311,7 @@ Claude Code can name a team project, our addition to #1561's first phase:
 
 **The binding** (#1561, "The binding"). A served search returns a binding, which the hook keeps with the turn and sends back with its store. If the person's memory was erased since the search, the platform refuses the store (`binding-not-held`). Both ways it is a `binding` field in the JSON body, as #1618's API has it: the search's answer carries it, and the store's body sends it back (`binding_of()`, `Pair.payload()`). A store that sent it anywhere else would be stored with no check.
 
-A turn is stored only if its search was served. A turn whose search was refused, failed or was skipped in a backoff has no binding, and is not stored (`not_stored_search_not_served` in the log). Two exceptions, for platforms from before #1561: a 404 to a search counts as served with nothing found, and a served search with no binding still lets the turn be stored (logged once as `no_binding`).
+A turn is stored only if its search was served. A turn whose search was refused, failed or was skipped in a backoff has no binding, and is not stored (`not_stored_search_not_served` in the log). The same goes for an answer the platform gave without a binding (logged once as `no_binding`), and for a 404: the block, if any, is still given, but nothing is stored, since a store without a binding is one the platform cannot check against an erasure. The platform answers a person with no memory yet with 200, an empty result and a binding. Replay drops a record with an empty binding.
 
 What a turn keeps (its memory block) stays with the LiteLLM key it came on: a request on another key does not continue the turn.
 

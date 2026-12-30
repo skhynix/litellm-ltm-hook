@@ -21,7 +21,8 @@ Options:
   --org ORG_ID   target this raw org_id directly
   --user USER_ID derive org_id from this user identifier (slugified)
   --dry-run      list what would be deleted, delete nothing
-  --keep USER    comma-separated producer_ids to preserve (e.g. alice@example.com)
+  --keep USER    comma-separated users to preserve, each by email or by producer_id
+                 (e.g. alice@example.com or alice_example_com)
 
 Run:
   python3 tools/cleanup_memories.py --user alice@example.com
@@ -64,7 +65,9 @@ i = 0
 while i < len(args):
     a = args[i]
     if a == "--keep" and i + 1 < len(args):
-        keep = {x.strip() for x in args[i + 1].split(",") if x.strip()}
+        # The core hook stores the producer_id slugified: match a user given either way.
+        named = {x.strip() for x in args[i + 1].split(",") if x.strip()}
+        keep = named | {_to_org_id(x) for x in named}
         i += 2
         continue
     if a == "--org" and i + 1 < len(args):
